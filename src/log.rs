@@ -1,6 +1,3 @@
-use core::f32 as f;
-use ieee754::Ieee754;
-
 /// Compute a fast approximation of the base-2 logarithm of `x`.
 ///
 /// The maximum relative error across all positive f32s (including
@@ -20,30 +17,40 @@ use ieee754::Ieee754;
 /// | `log2_raw(x)` | 2.7            |
 #[inline]
 pub fn log2(x: f32) -> f32 {
-    let (sign, exp, signif) = x.decompose_raw();
-    if sign {
-        f::NAN
-    } else if exp == 0 {
-        log2_exp_0(signif)
-    } else if exp == 0xFF {
-        if signif == 0 {
-            f::INFINITY
-        } else {
-            f::NAN
-        }
-    } else {
-        log2_raw(x)
-    }
-}
+    let raw_bits = x.to_bits();
+    let is_normal = raw_bits.wrapping_sub(0x0080_0000) < 0x7f00_0000;
 
-#[inline(never)]
-fn log2_exp_0(signif: u32) -> f32 {
-    if signif == 0 {
-        f::NEG_INFINITY
+    let (bits, exp_bias) = if is_normal {
+        (raw_bits, 0i32)
     } else {
-        // denormal
-        let zeros = signif.leading_zeros() - 9 + 1;
-        -126.0 - zeros as f32 + log2(f32::recompose_raw(false, 127, signif << zeros))
+        // Normalize positive subnormals without FP multiplication (which could
+        // overflow for large normal x): `((bits & 0x7fffff) | 1.0) - 1.0 == x * 2^126`.
+        let sub_norm = f32::from_bits((raw_bits & 0x007f_ffff) | 0x3f80_0000) - 1.0;
+        (sub_norm.to_bits(), -126)
+    };
+
+    let shifted = bits.wrapping_sub(0x3f40_0000);
+    let add_exp = (((shifted as i32) >> 23) + exp_bias) as f32;
+    let normalised = f32::from_bits((shifted & 0x007f_ffff).wrapping_add(0x3f40_0000)) - 1.0;
+
+    const A: f32 = -0.6296735;
+    const B: f32 = 1.466967;
+    let n2 = normalised * normalised;
+    let res = (add_exp + B * normalised) + A * n2;
+
+    if is_normal {
+        res
+    } else {
+        // Handle +inf -> +inf, NaN -> NaN, negative -> NaN, +/-0.0 -> -inf;
+        // positive subnormals pass through `res`.
+        let res = if x < f32::INFINITY { res } else { x };
+        let neg_mask = ((raw_bits as i32) >> 31) as u32;
+        let res = f32::from_bits(res.to_bits() | neg_mask);
+        if x == 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            res
+        }
     }
 }
 
@@ -64,15 +71,16 @@ fn log2_exp_0(signif: u32) -> f32 {
 /// | `log2_raw(x)` | 2.7            |
 #[inline]
 pub fn log2_raw(x: f32) -> f32 {
-    let (_sign, exp, signif) = x.decompose_raw();
-    debug_assert!(!_sign && 1 <= exp && exp <= 254);
+    let bits = x.to_bits();
+    debug_assert!(bits.wrapping_sub(0x0080_0000) < 0x7f00_0000);
 
-    let high_bit = ((signif >> 22) & 1) as u8;
-    let add_exp = (exp + high_bit) as i32 - 127;
-    let normalised = f32::recompose_raw(false, 0x7F ^ high_bit, signif) - 1.0;
+    let shifted = bits.wrapping_sub(0x3f40_0000);
+    let add_exp = ((shifted as i32) >> 23) as f32;
+    let normalised = f32::from_bits((shifted & 0x007f_ffff).wrapping_add(0x3f40_0000)) - 1.0;
     const A: f32 = -0.6296735;
     const B: f32 = 1.466967;
-    add_exp as f32 + normalised * (B + A * normalised)
+    let n2 = normalised * normalised;
+    (add_exp + B * normalised) + A * n2
 }
 
 #[cfg(test)]
@@ -142,5 +150,130 @@ mod tests {
             true
         }
         qc::quickcheck(prop as fn(u8, u16) -> bool)
+    }
+
+    #[test]
+    fn log2_special_values_and_boundaries() {
+        // Custom-payload and negative NaNs must propagate as NaN.
+        for &bits in &[
+            0x7fc0_0000u32,
+            0x7fc0_1234u32,
+            0xffc0_5678u32,
+            0x7f80_0001u32,
+            0xffff_ffffu32,
+        ] {
+            assert!(log2(f32::from_bits(bits)).is_nan());
+        }
+
+        // Negative values (including negative subnormals and -inf) return NaN.
+        for &x in &[
+            -f32::from_bits(1),
+            -f32::from_bits(0x007f_ffff),
+            -f32::from_bits(0x0080_0000),
+            -1.0,
+            -f32::from_bits(0x7f7f_ffff),
+            f32::from_bits(0xff80_0000),
+        ] {
+            assert!(log2(x).is_nan(), "log2({}) should be NaN", x);
+        }
+
+        // Zero (+/-0.0) -> -inf, +inf -> +inf.
+        assert_eq!(log2(0.0), f32::from_bits(0xff80_0000));
+        assert_eq!(log2(-0.0), f32::from_bits(0xff80_0000));
+        assert_eq!(log2(f32::from_bits(0x7f80_0000)), f32::from_bits(0x7f80_0000));
+
+        // Exact powers of two across subnormal and normal exponents.
+        assert_eq!(log2(f32::from_bits(1)), -149.0);
+        for shift in 0..23u32 {
+            let x = f32::from_bits(1u32 << shift);
+            assert_eq!(log2(x), -149.0 + shift as f32);
+        }
+        for exp in 1..=254u32 {
+            let x = f32::from_bits(exp << 23);
+            let expected = exp as i32 - 127;
+            assert_eq!(log2(x), expected as f32);
+            assert_eq!(log2_raw(x), expected as f32);
+        }
+
+        // Subnormal/normal and mantissa-split (0x400000 = 1.5) boundaries.
+        for &bits in &[
+            0x007f_fffeu32,
+            0x007f_ffffu32,
+            0x0080_0000u32,
+            0x0080_0001u32,
+            0x3fbf_ffffu32,
+            0x3fc0_0000u32,
+            0x3fc0_0001u32,
+            0x7f7f_fffeu32,
+            0x7f7f_ffffu32,
+        ] {
+            let x = f32::from_bits(bits);
+            let got = log2(x);
+            let ref_v = (x as f64).log2() as f32;
+            let abs = (got - ref_v).abs();
+            let rel = if ref_v == 0.0 { abs } else { abs / ref_v.abs() };
+            assert!(
+                abs < 0.009 && rel < 0.022,
+                "bits={:#010x}: got={}, ref={}, abs={}, rel={}",
+                bits,
+                got,
+                ref_v,
+                abs,
+                rel
+            );
+            if bits >= 0x0080_0000 {
+                assert_eq!(got.to_bits(), log2_raw(x).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn log2_broad_normal_and_subnormal_sweep_vs_f64() {
+        // Sweep all 254 normal exponents with 256 mantissa samples each (including split point).
+        for exp in 1..=254u32 {
+            for k in 0..256u32 {
+                let mant = (k << 15) | ((k & 7) << 2);
+                let x = f32::from_bits((exp << 23) | mant);
+                let got = log2(x);
+                let raw = log2_raw(x);
+                assert_eq!(got.to_bits(), raw.to_bits());
+                let ref_v = (x as f64).log2() as f32;
+                let abs = (got - ref_v).abs();
+                let rel = if ref_v == 0.0 { abs } else { abs / ref_v.abs() };
+                assert!(
+                    abs < 0.009 && rel < 0.022,
+                    "x={}: got={}, ref={}, abs={}, rel={}",
+                    x,
+                    got,
+                    ref_v,
+                    abs,
+                    rel
+                );
+            }
+        }
+
+        // Sweep positive subnormals across all 23 leading-bit classes.
+        for bit in 0..23u32 {
+            let base = 1u32 << bit;
+            let stride = (base >> 8).max(1);
+            let mut m = 0u32;
+            while m < base {
+                let x = f32::from_bits(base | m);
+                let got = log2(x);
+                let ref_v = (x as f64).log2() as f32;
+                let abs = (got - ref_v).abs();
+                let rel = abs / ref_v.abs();
+                assert!(
+                    abs < 0.009 && rel < 0.022,
+                    "subnormal {:#010x}: got={}, ref={}, abs={}, rel={}",
+                    base | m,
+                    got,
+                    ref_v,
+                    abs,
+                    rel
+                );
+                m += stride;
+            }
+        }
     }
 }
